@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 import uuid
 from dataclasses import asdict, dataclass
@@ -54,9 +55,19 @@ class ApprovalQueue:
         self.policy = policy or Policy()
         self.records: list[Record] = []
         if path.exists():
-            for line in path.read_text().splitlines():
-                if line.strip():
+            for lineno, line in enumerate(path.read_text().splitlines(), start=1):
+                if not line.strip():
+                    continue
+                try:
                     self.records.append(Record(**json.loads(line)))
+                except (json.JSONDecodeError, TypeError) as exc:
+                    # Fail loudly with the location: silently skipping a
+                    # record would break the chain in a way that looks
+                    # like tampering, and guessing is worse than stopping.
+                    raise ValueError(
+                        f"audit log {path} line {lineno} is unreadable "
+                        f"({exc}); refusing to load a partial history"
+                    ) from exc
 
     # -- internals -----------------------------------------------------
     def _append(self, **fields) -> Record:
@@ -72,15 +83,28 @@ class ApprovalQueue:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a") as fh:
             fh.write(json.dumps(asdict(record)) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())  # approval must survive a crash
         return record
 
-    def _latest(self, record_id: str) -> Record:
+    def latest(self, record_id: str) -> Record:
+        """Most recent record for a proposal id (its current state)."""
         for record in reversed(self.records):
             if record.id == record_id:
                 return record
         raise KeyError(f"unknown proposal id: {record_id}")
 
-    def spent_today(self) -> Decimal:
+    # Backwards-compatible alias.
+    _latest = latest
+
+    def committed_today(self) -> Decimal:
+        """XLM committed in the last 24h: executed *and* approved.
+
+        Approved-but-not-yet-executed payments reserve budget.
+        Counting only executed payments would let an agent queue many
+        proposals while the spent total still reads zero, then execute
+        them all past the daily cap.
+        """
         day_start = time.time() - 24 * 3600
         total = Decimal("0")
         seen: set[str] = set()
@@ -88,9 +112,31 @@ class ApprovalQueue:
             if record.id in seen:
                 continue
             seen.add(record.id)
-            if record.status == "executed" and record.created_at >= day_start:
+            if record.status in ("approved", "executed") and record.created_at >= day_start:
                 total += Decimal(record.amount_xlm)
         return total
+
+    # Kept for compatibility; semantics are "committed", see above.
+    spent_today = committed_today
+
+    def _check_fresh(self, record: Record, action: str) -> None:
+        age = time.time() - record.created_at
+        if age > self.policy.approval_ttl_seconds:
+            raise ValueError(
+                f"proposal {record.id} is {int(age)}s old, past the "
+                f"{self.policy.approval_ttl_seconds}s approval TTL; "
+                f"refusing to {action} on stale consent — re-propose instead"
+            )
+
+    @staticmethod
+    def _check_approver(record: Record, approver: str) -> None:
+        if not approver.strip():
+            raise ValueError("approver identity is required")
+        if approver.strip() == record.agent.strip():
+            raise ValueError(
+                "separation of duties: the proposing agent cannot "
+                "approve or reject its own proposal"
+            )
 
     # -- public API ----------------------------------------------------
     def propose(self, proposal: Proposal) -> tuple[Record, Verdict]:
@@ -104,7 +150,8 @@ class ApprovalQueue:
             status=status,
             agent=proposal.agent,
             destination=proposal.destination,
-            amount_xlm=str(proposal.amount_xlm),
+            # format(..., "f") so 1e1 is stored as "10", never "1E+1".
+            amount_xlm=format(proposal.amount_xlm, "f"),
             purpose=proposal.purpose,
             verdict=verdict.decision.value,
             reasons=list(verdict.reasons),
@@ -122,23 +169,42 @@ class ApprovalQueue:
         return self._append(**fields)
 
     def approve(self, record_id: str, approver: str) -> Record:
-        record = self._latest(record_id)
+        record = self.latest(record_id)
         if record.status != "pending":
             raise ValueError(f"proposal {record_id} is {record.status}, not pending")
+        self._check_approver(record, approver)
+        self._check_fresh(record, "approve")
+        # Re-check the daily cap at approval time. Pending proposals do
+        # not reserve budget, so without this an agent could queue many
+        # proposals under the cap and have them all approved past it.
+        committed = self.committed_today()
+        if committed + Decimal(record.amount_xlm) > self.policy.daily_cap:
+            raise ValueError(
+                f"approving {record.amount_xlm} XLM would exceed the daily "
+                f"cap {self.policy.daily_cap} XLM (already committed "
+                f"today: {committed} XLM)"
+            )
         return self._transition(record, "approved", approver=approver)
 
     def reject(self, record_id: str, approver: str) -> Record:
-        record = self._latest(record_id)
+        record = self.latest(record_id)
         if record.status != "pending":
             raise ValueError(f"proposal {record_id} is {record.status}, not pending")
+        self._check_approver(record, approver)
         return self._transition(record, "rejected", approver=approver)
 
     def mark_executed(self, record_id: str, tx_hash: str) -> Record:
-        record = self._latest(record_id)
+        record = self.latest(record_id)
         if record.status != "approved":
             raise ValueError(
                 f"proposal {record_id} is {record.status}; only approved "
                 "proposals may move money"
+            )
+        self._check_fresh(record, "execute")
+        if not self.verify_chain():
+            raise ValueError(
+                "audit chain is broken; refusing to execute on a "
+                "tampered history"
             )
         return self._transition(record, "executed", tx_hash=tx_hash)
 
